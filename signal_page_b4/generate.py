@@ -1,15 +1,17 @@
-"""B4V9 成长价值轮动策略 — 每日信号生成器（B4V8基线 + AW窗口35）
+"""B4V10 成长价值轮动策略 — 每日信号生成器（B4V9基线 + HAD）
 本脚本完全自包含，可直接在 GitHub Actions 上运行。
 依赖: pip install requests pandas numpy matplotlib
 
-B4V9 = B4V8 默认配置 + 唯一参数改动 aw_flip_window: 20 → 35
-有效策略层级 = B4V4(6层) + 第10层 AW反打脸保护(slow_dc) + 第11层 RCD轮动减仓(rot_z)
-  - 第10层 AW: 近35日T符号翻转>=5次判为震荡态, 震荡态内换向确认门槛 5天→7天,
+B4V10 = B4V9 生产基线 + 第15层持有间隔自适应确认（HAD）
+有效策略层级 = B4V4(6层) + 第10层 AW反打脸保护(slow_dc) + 第11层 RCD轮动减仓(rot_z) + 第15层 HAD
+  - 第10层 AW: 近35日T符号翻转>=5次判为震荡态, 震荡态内换向确认门槛为当前翻转 dc+2,
     削减低质量"来回切"换向; fw=35 比 fw=20 判定更严格, 仅在真震荡时加严
   - 第11层 RCD: 持有腿波动率标准化急跌(<=-1.6σ)且相对另一腿超额<=-4%且另一腿上涨
     (资金轮动型急跌)时, 仓位减半; 持有腿止跌回升或方向切换后回补
-官方引擎(截至2026-10-13): 年化45.77% / Calmar2.08 / 最大回撤-22.03%
-  (vs B4V4口径 fw20: 45.48% / 1.88 / -24.18%)
+  - 第15层 HAD: 距上次原始T翻转>=15个交易日时本次确认DC=4，否则DC=5；
+    每次全量重算历史翻转序列，仅使用截至当日的信息，无需额外持久化状态
+官方引擎(截至2026-11-06): 年化47.23% / Calmar2.265 / 最大回撤-20.85%
+  (vs B4V9固定DC=5: 44.97% / 2.042 / -22.03%)
 
 继承自B4V4：
   - 信号与收益计算与官方引擎同源：使用成长100(480080)/价值100(480081)指数，
@@ -57,7 +59,7 @@ plt.rcParams['axes.unicode_minus'] = False
 
 warnings.filterwarnings('ignore')
 
-# ========== B4V9策略配置 ==========
+# ========== B4V10策略配置 ==========
 # 信号与收益计算统一使用官方引擎同源指数：成长100(480080)/价值100(480081)
 CODE_G = '480080'     # 成长100指数（策略信号基准）
 CODE_V = '480081'     # 价值100指数（策略信号基准）
@@ -70,7 +72,7 @@ GROWTH_ETF_NAME = '易方达成长ETF'
 VALUE_ETF_NAME = '易方达价值ETF'
 FETCH_START = '2012-01-01'   # 拉取起始日期（覆盖官方引擎2013起全量回测）
 
-# B4V9策略核心参数（与 strategies/growth_value_rotation_b4v9/params.py BASELINE_PARAMS 一致）
+# B4V10策略核心参数（与 strategies/growth_value_rotation_b4v10/params.py BASELINE_PARAMS 一致）
 B4_PARAMS = dict(
     dc=5,                # 方向确认天数
     dc_tolerance=0.09,   # DC容差：连续dc天中允许1天反向但|T|<=0.09，仍算一致
@@ -88,7 +90,7 @@ B4_PARAMS = dict(
     black_swan_v_thresh=0.03,
     black_swan_lookback=5,
     momentum_period=10,
-    # 第10层：反打脸保护 AW（slow_dc）—— B4V9 唯一改动：aw_flip_window 20→35
+    # 第10层：反打脸保护 AW（slow_dc），HAD启用时门槛联动为当前翻转dc+2
     aw_mode='slow_dc',            # 生产固定 slow_dc；'none' 可关闭回退 B4V4 行为
     aw_flip_window=35,           # 震荡态检测窗口：近35日T符号翻转次数（B4V4口径为20）
     aw_flip_thresh=5,            # 翻转次数阈值：>=5 判为震荡态
@@ -108,6 +110,11 @@ B4_PARAMS = dict(
     dr_drop20=0.12,
     dr_spread20=0.05,
     dr_deep_scale=0.0,
+    # 第15层：持有间隔自适应确认 HAD（仅改逐次翻转确认天数）
+    dc_sched_mode='hold',        # none/hold；none 时回退 B4V9 固定 DC=5
+    dc_sched_threshold=15,       # 距上次原始翻转 >=15 个交易日使用 fast
+    dc_sched_fast=4,             # 长间隔翻转确认天数
+    dc_sched_slow=5,             # 短间隔翻转确认天数（基线 dc）
 )
 
 
@@ -331,7 +338,7 @@ def _etf_fallback_fill(cached_df, code, name):
     return combined.set_index('date')['close']
 
 
-# ========== B4V9 辅助函数 ==========
+# ========== B4V10 辅助函数 ==========
 def _calc_low_peak_rise(g_close, lookback_window):
     """预计算每个交易日的Low、Peak、peak_rise_pct、current_rise_pct、rise_days
 
@@ -375,14 +382,15 @@ def _calc_low_peak_rise(g_close, lookback_window):
     return low_series, peak_series, peak_rise_pct_series, current_rise_pct_series, rise_days_series
 
 
-# ========== B4V9 信号计算（B4V4 6层 + 第10层AW + 第11层RCD） ==========
+# ========== B4V10 信号计算（B4V9基线 + 第15层HAD） ==========
 def compute_signals(g_close, v_close, params):
-    """B4V9 信号计算（B4V8默认基线 + aw_flip_window=35）
+    """B4V10 信号计算（B4V9生产基线 + 第15层HAD）
 
     有效层级：
     第1层 DC   — 方向确认：T值方向需连续 dc 天一致才确认（容差允许1天反向|T|<=dc_tolerance）
+    第15层 HAD — 距上次原始T翻转>=15日时本次DC=4，否则DC=5
     第2层 DCD  — 方向冷却：换向后需等 dcd 天才允许再次换向
-    第10层 AW  — 反打脸保护：近35日T翻转>=5次的震荡态内，换向确认 5天→7天
+    第10层 AW  — 反打脸保护：近35日T翻转>=5次的震荡态内，换向确认门槛为当前翻转dc+2
     第3层 弱信号 — T弱+斜率弱 → 空仓
     第4层 BIAS — 超买保护：偏离MA20>bias_high → 清仓
     第5层 牛市止损 — 超级牛市锁满全程; 新高试错或时间到期解锁
@@ -400,23 +408,44 @@ def compute_signals(g_close, v_close, params):
     n = len(t)
     index = t.index
 
-    # ===== L1: 方向确认 (DC) — 固定周期 + 容差 =====
+    # ===== L1 + L15: 方向确认 (DC) + 持有间隔自适应确认 (HAD) =====
     # T>0 → growth, T<0 → value
-    # 需连续 dc 天方向一致才确认
-    # 容差(dc_tolerance): 连续 dc 天中若仅1天反向但 |T| <= dc_tolerance，仍视为一致
+    # 距上次原始T翻转>=dc_sched_threshold天时，本次翻转使用fast确认，否则使用slow。
     dc = params.get('dc', 5)
     dc_tolerance = params.get('dc_tolerance', 0.0)
     raw_dir = (t > 0).map({True: 'growth', False: 'value'})
+    dc_by_day = np.full(n, dc, dtype=int)
+    _dc_dynamic = False
+    if params.get('dc_sched_mode', 'none') == 'hold':
+        _sign = np.sign(t)
+        _raw_flip = ((_sign != _sign.shift(1)) & _sign.notna() & _sign.shift(1).notna()
+                     & (_sign != 0) & (_sign.shift(1) != 0))
+        _flip_idx = np.where(_raw_flip.values)[0]
+        _thr = int(params.get('dc_sched_threshold', 15))
+        _fast = int(params.get('dc_sched_fast', 4))
+        _slow = int(params.get('dc_sched_slow', dc))
+        _flip_dc = np.full(len(_flip_idx), _slow, dtype=int)
+        for _k in range(1, len(_flip_idx)):
+            if _flip_idx[_k] - _flip_idx[_k - 1] >= _thr:
+                _flip_dc[_k] = _fast
+        _event_no = _raw_flip.cumsum().values - 1
+        for _i in range(n):
+            _e = int(_event_no[_i])
+            if _e >= 0:
+                dc_by_day[_i] = _flip_dc[_e]
+        _dc_dynamic = True
+
     mask = np.ones(n, dtype=bool)
     for i in range(n):
-        if dc > 1:
-            start = max(0, i - dc + 1)
+        dc_i = int(dc_by_day[i])
+        if dc_i > 1:
+            start = max(0, i - dc_i + 1)
             window = raw_dir.iloc[start:i + 1]
             window_t = t.iloc[start:i + 1]
-            if len(window) < dc:
+            if len(window) < dc_i:
                 mask[i] = False
                 continue
-            main_dir = window.iloc[-1]  # 以最后一天方向为主方向
+            main_dir = window.iloc[-1]
             opp_mask = window != main_dir
             opp_count = opp_mask.sum()
             if opp_count == 0:
@@ -451,9 +480,9 @@ def compute_signals(g_close, v_close, params):
 
     # ===== L10: 反打脸保护 (AW — Anti-Whipsaw) =====
     # 震荡态检测: 近 aw_flip_window 日 T 符号翻转次数 >= aw_flip_thresh → 震荡态。
-    # slow_dc 动作: 震荡态内换向需新方向连续 aw_dc_strict(=7) 天确认（正常 dc=5），
+    # HAD启用时，震荡态门槛随当前翻转联动为dc+2；否则保持固定aw_dc_strict。
     # 非震荡态行为完全不变。慢均线预热不足的早期区间不判震荡。
-    # 与 strategies/growth_value_rotation_b4v9/signal_generator_dct.py 同源（标签 growth/value）。
+    # 与 strategies/growth_value_rotation_b4v10/signal_generator_dct.py 同源（标签 growth/value）。
     aw_mode = params.get('aw_mode', 'none')
     aw_whipsaw_flag = np.zeros(n, dtype=bool)
     if aw_mode != 'none':
@@ -464,6 +493,12 @@ def compute_signals(g_close, v_close, params):
         whipsaw = (flip_w >= params.get('aw_flip_thresh', 5)) & _anchor_ma.notna()
         aw_whipsaw_flag = whipsaw.fillna(False).values
         dc_strict = params.get('aw_dc_strict', 7)
+        if params.get('aw_strict_mode') == 'fixed':
+            _strict_arr = np.full(n, dc_strict, dtype=int)
+        elif _dc_dynamic:
+            _strict_arr = dc_by_day.astype(int) + 2
+        else:
+            _strict_arr = np.full(n, dc_strict, dtype=int)
         _raw_arr = raw_dir.values
 
         aw_dir = dir_raw.copy()
@@ -476,7 +511,7 @@ def compute_signals(g_close, v_close, params):
                 else:
                     allow = False
                     if aw_mode == 'slow_dc':
-                        k = int(dc_strict)
+                        k = int(_strict_arr[i])
                         s = max(0, i - k + 1)
                         allow = (_raw_arr[s:i + 1] == cand).all()
                     aw_dir.iloc[i] = cand if allow else prev
@@ -627,7 +662,7 @@ def compute_signals(g_close, v_close, params):
     # 仅"资金轮动型"急跌减仓: 持有腿波动率标准化急跌 + 相对另一腿显著走弱 + 另一腿上涨。
     # 普跌型(两腿同跌)不干预, 交给L8清仓与V型反弹, 避免反弹中踏空。
     # 动作: 触发后 wt *= dr_scale(半仓); 持有腿止跌回升(dr_rec)或方向切换后回补。
-    # 与 strategies/growth_value_rotation_b4v9/signal_generator_dct.py 同源。
+    # 与 strategies/growth_value_rotation_b4v10/signal_generator_dct.py 同源。
     dr_mode = params.get('dr_mode', 'none')
     rcd_flag = np.zeros(n, dtype=bool)
     if dr_mode != 'none':
@@ -821,9 +856,10 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
     v_days = (recent['dir'] == 'value').sum()
     c_days = n - g_days - v_days
 
-    version_info = (f'B4V9(指数同源·AW反打脸fw{p.get("aw_flip_window", 35)}+RCD轮动减仓) · '
+    version_info = (f'B4V10(指数同源·HAD持有间隔确认+AW反打脸fw{p.get("aw_flip_window", 35)}+RCD轮动减仓) · '
                     f'成长100/价值100 · '
-                    f'DC={p["dc"]} 容差={p.get("dc_tolerance", 0)} DCD={p["dcd"]} '
+                    f'DC={p.get("dc_sched_fast", 4)}/{p.get("dc_sched_slow", 5)}(间隔≥{p.get("dc_sched_threshold", 15)}日→{p.get("dc_sched_fast", 4)}) '
+                    f'容差={p.get("dc_tolerance", 0)} DCD={p["dcd"]} '
                     f'动量={p["momentum_period"]}日 窗口={p.get("l5_lookback_window", 65)}日')
     t60_mean = df['T'].tail(60).abs().mean()
 
@@ -893,7 +929,7 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>B4V9 · 每日信号 — Panda AI</title>
+<title>B4V10 · 每日信号 — Panda AI</title>
 <script src="assets/chart.umd.min.js"></script>
 <script src="assets/chartjs-plugin-zoom.min.js"></script>
 <style>
@@ -991,7 +1027,7 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
 <div class="container">
   <div class="header">
     <div>
-      <h1>⚡ B4V9 · Panda AI</h1>
+      <h1>⚡ B4V10 · Panda AI</h1>
       <div class="sub">{version_info}</div>
     </div>
     <div class="date">{beijing_now().strftime('%Y-%m-%d<br>%H:%M')}</div>
@@ -1016,7 +1052,7 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
         <div class="row"><span class="label">比价偏离MA20</span>
           <span class="value">{latest['dev_pct']:+.2f}%</span></div>
         <div class="row"><span class="label">策略版本</span>
-          <span class="value">B4V9 (AW反打脸fw35 + RCD轮动减仓 + L5锁满全程 + DC容差)</span></div>
+          <span class="value">B4V10 (HAD持有间隔确认 + AW反打脸fw35 + RCD轮动减仓 + L5锁满全程)</span></div>
       </div>
     </div>
   </div>
@@ -1055,7 +1091,7 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
   </div>
 
   <div class="charts">
-    <img src="data:image/png;base64,{chart_b64}" alt="B4V9信号图表">
+    <img src="data:image/png;base64,{chart_b64}" alt="B4V10信号图表">
   </div>
 
   <div class="grid">
@@ -1131,11 +1167,11 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
   </div>
 
   <div class="footer">
-    B4V9 · 成长价值轮动策略（L5锁满全程 · AW反打脸 · RCD轮动减仓 · 指数同源）<br>
+    B4V10 · 成长价值轮动策略（HAD持有间隔确认 · L5锁满全程 · AW反打脸 · RCD轮动减仓 · 指数同源）<br>
     信号基准: 成长100(480080)/价值100(480081) · 收益按指数收盘价计<br>
     实盘通道: 易方达成长ETF(159259)/易方达价值ETF(159263)<br>
-    参数: DC={p["dc"]} 容差={p.get("dc_tolerance", 0)} DCD={p["dcd"]} rt={p["rt"]} BIAS={p["bias_high"]} 动量={p["momentum_period"]}日<br>
-    第10层 AW: 反打脸保护(近{p.get("aw_flip_window", 35)}日T翻转≥{p.get("aw_flip_thresh", 5)}次判震荡, 确认{p["dc"]}→{p.get("aw_dc_strict", 7)}天) · 第11层 RCD: 轮动型急跌减仓至{p.get("dr_scale", 0.5)*100:.0f}%<br>
+    参数: DC={p.get("dc_sched_fast", 4)}/{p.get("dc_sched_slow", 5)}(翻转间隔≥{p.get("dc_sched_threshold", 15)}日→{p.get("dc_sched_fast", 4)}) 容差={p.get("dc_tolerance", 0)} DCD={p["dcd"]} rt={p["rt"]} BIAS={p["bias_high"]} 动量={p["momentum_period"]}日<br>
+    第10层 AW: 反打脸保护(近{p.get("aw_flip_window", 35)}日T翻转≥{p.get("aw_flip_thresh", 5)}次判震荡, 确认门槛=当前翻转DC+2) · 第11层 RCD: 轮动型急跌减仓至{p.get("dr_scale", 0.5)*100:.0f}%<br>
     第5层: 牛市止损(超级牛市锁满全程; 新高试错或时间到期解锁) · 第8层: 黑天鹅保护(固定10日动量解锁)<br>
     数据来源: cnindex.com.cn · 自动生成于 {beijing_now().strftime('%Y-%m-%d %H:%M')}<br>
     ⚠️ 仅供参考，不构成投资建议
@@ -1552,16 +1588,17 @@ document.getElementById('btn-all').classList.add('active');
 
 # ========== 主流程 ==========
 def main():
-    parser = argparse.ArgumentParser(description='B4V9 每日信号生成器 — Panda AI')
+    parser = argparse.ArgumentParser(description='B4V10 每日信号生成器 — Panda AI')
     parser.add_argument('--out-dir', type=str, default=None,
                         help='输出目录，默认 signal_page_b4/docs/')
     args = parser.parse_args()
 
     print('=' * 50)
-    print('  ⚡ B4V9 (AW反打脸 + RCD轮动减仓) 每日信号生成器')
+    print('  ⚡ B4V10 (HAD持有间隔确认 + AW反打脸 + RCD轮动减仓) 每日信号生成器')
     print(f'  {beijing_now().strftime("%Y-%m-%d %H:%M")}')
-    print(f'  策略版本: B4V9 (B4V8默认基线 + aw_flip_window 20→35)')
-    print(f'  参数: DC={B4_PARAMS["dc"]} DCD={B4_PARAMS["dcd"]} '
+    print(f'  策略版本: B4V10 (B4V9生产基线 + 第15层HAD)')
+    print(f'  参数: DC={B4_PARAMS.get("dc_sched_fast")}/{B4_PARAMS.get("dc_sched_slow")} '
+          f'HAD阈值={B4_PARAMS.get("dc_sched_threshold")}日 DCD={B4_PARAMS["dcd"]} '
           f'rt={B4_PARAMS["rt"]} 动量={B4_PARAMS["momentum_period"]}日 '
           f'AW={B4_PARAMS.get("aw_mode")}/fw{B4_PARAMS.get("aw_flip_window")} '
           f'RCD={B4_PARAMS.get("dr_mode")}/z{B4_PARAMS.get("dr_z")}')
@@ -1575,8 +1612,8 @@ def main():
     g, v = g[common], v[common]
     print(f'  共同交易日: {len(g)}天 ({g.index[0].date()} ~ {g.index[-1].date()})')
 
-    # 2. 计算信号（B4V9：B4V4 6层 + 第10层AW + 第11层RCD）
-    print('\n🧮 计算信号 (B4V9 AW+RCD 逻辑)...')
+    # 2. 计算信号（B4V10：B4V9生产基线 + 第15层HAD）
+    print('\n🧮 计算信号 (B4V10 HAD+AW+RCD 逻辑)...')
     df = compute_signals(g, v, B4_PARAMS)
 
     # 2.5 计算P&L净值（与官方引擎同源：基于指数收盘价）
@@ -1697,7 +1734,7 @@ def main():
     # JSON信号输出
     signal_json = {
         'generated_at': beijing_now().strftime('%Y-%m-%d %H:%M:%S'),
-        'strategy': 'B4V9 (AW反打脸fw35 + RCD轮动减仓 + L5锁满全程 · 指数同源)',
+        'strategy': 'B4V10 (HAD持有间隔确认 + AW反打脸fw35 + RCD轮动减仓 + L5锁满全程 · 指数同源)',
         'params': B4_PARAMS,
         'latest_signal': {
             'date': df.index[-1].strftime('%Y-%m-%d'),
