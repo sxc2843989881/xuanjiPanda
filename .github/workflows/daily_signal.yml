@@ -7,6 +7,12 @@ on:
     # 故排到发布之后，确保当天即能取到最新指数
     - cron: '0 13 * * 1-5'
   workflow_dispatch:  # 手动触发
+    inputs:
+      notify_test:
+        description: '发送Server酱微信测试提醒（不影响正式提醒状态）'
+        required: false
+        default: false
+        type: boolean
   push:
     branches: [main]
 
@@ -40,6 +46,15 @@ jobs:
           restore-keys: |
             index-cache-
 
+      - name: 恢复微信提醒状态缓存
+        uses: actions/cache@v4
+        with:
+          path: signal_page_b4/data/serverchan_notify_state.json
+          # 每次运行保存新缓存、恢复最近一次状态，避免手动重跑重复提醒
+          key: serverchan-notify-${{ github.run_id }}
+          restore-keys: |
+            serverchan-notify-
+
       - name: 安装依赖
         run: |
           pip install requests pandas numpy matplotlib adata
@@ -47,7 +62,10 @@ jobs:
           # 每次构建均为全新环境、无matplotlib字体缓存，generate.py首次运行会自动扫描到该字体
           sudo apt-get update && sudo apt-get install -y fonts-noto-cjk
 
-      - name: 生成B4V10信号页面
+      - name: 生成B4V10信号页面并发送调仓微信提醒
+        env:
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          SERVERCHAN_NOTIFY_TEST: ${{ inputs.notify_test }}
         run: python signal_page_b4/generate.py
 
       - name: 上传 Pages 制品

@@ -21,7 +21,7 @@ B4V10 = B4V9 生产基线 + 第15层持有间隔自适应确认（HAD）
   - DCD从6天优化至5天
   - L5超级牛市锁满全程（移除深度回撤提前解锁）
 """
-import os, base64, io, json, warnings, argparse, time, shutil
+import os, base64, io, json, warnings, argparse, time, shutil, re
 from datetime import datetime, timedelta, timezone
 
 BEIJING_TZ = timezone(timedelta(hours=8))
@@ -1586,6 +1586,97 @@ document.getElementById('btn-all').classList.add('active');
 </html>'''
 
 
+# ========== Server酱微信提醒 ==========
+NOTIFY_STATE_PATH = os.path.join(DATA_DIR, 'serverchan_notify_state.json')
+SIGNAL_PAGE_URL = 'https://sxc2843989881.github.io/xuanjiPanda/'
+
+
+def maybe_send_serverchan(df, latest, test=False):
+    """最终方向或仓位变化时发送微信提醒；成功发送后记录指纹避免重复。"""
+    sendkey = os.environ.get('SERVERCHAN_SENDKEY', '').strip()
+    if not sendkey:
+        print('  ℹ️ 未配置 SERVERCHAN_SENDKEY，跳过Server酱微信提醒')
+        return False
+
+    last, prev = df.iloc[-1], df.iloc[-2]
+    dir_now = last['dir'] if pd.notna(last['dir']) else 'cash'
+    dir_prev = prev['dir'] if pd.notna(prev['dir']) else 'cash'
+    wt_now, wt_prev = float(last['wt']), float(prev['wt'])
+    changed = dir_now != dir_prev or abs(wt_now - wt_prev) > 0.01
+    signal_date = df.index[-1].strftime('%Y-%m-%d')
+    fingerprint = f'{signal_date}|{dir_now}|{wt_now:.6f}'
+
+    if not test and not changed:
+        print('  ℹ️ 最终方向与仓位均未变化，不发送微信提醒')
+        return False
+
+    if not test and os.path.exists(NOTIFY_STATE_PATH):
+        try:
+            with open(NOTIFY_STATE_PATH, 'r', encoding='utf-8') as f:
+                state = json.load(f)
+            if state.get('fingerprint') == fingerprint:
+                print('  ℹ️ 该调仓信号已提醒过，跳过重复发送')
+                return False
+        except (OSError, ValueError):
+            print('  ⚠️ 微信提醒状态文件不可读，将按新信号处理')
+
+    labels = {'growth': '成长100', 'value': '价值100', 'cash': '空仓'}
+    old_label = f'{labels.get(dir_prev, dir_prev)} {wt_prev * 100:.0f}%'
+    new_label = f'{labels.get(dir_now, dir_now)} {wt_now * 100:.0f}%'
+    if test:
+        title = 'B4V10微信提醒测试'
+    elif dir_now != dir_prev:
+        title = f'B4V10信号切换：{labels.get(dir_prev, dir_prev)}→{labels.get(dir_now, dir_now)}'
+    else:
+        title = f'B4V10仓位调整：{labels.get(dir_now, dir_now)} {wt_now * 100:.0f}%'
+
+    body = (
+        f'**信号日期**：{signal_date}\n\n'
+        f'**持仓变化**：{old_label} → {new_label}\n\n'
+        f'**操作建议**：{latest["advice"]}\n\n'
+        f'**执行时间**：信号日下一交易日收盘\n\n'
+        f'[查看线上信号页]({SIGNAL_PAGE_URL})'
+    )
+    if sendkey.startswith('sctp'):
+        match = re.match(r'sctp(\d+)t', sendkey)
+        if not match:
+            print('  ⚠️ SERVERCHAN_SENDKEY 格式无效，未发送微信提醒')
+            return False
+        url = f'https://{match.group(1)}.push.ft07.com/send/{sendkey}.send'
+    else:
+        url = f'https://sctapi.ftqq.com/{sendkey}.send'
+
+    import requests
+    try:
+        response = requests.post(
+            url, json={'title': title, 'desp': body},
+            headers={'Content-Type': 'application/json;charset=utf-8'}, timeout=20)
+        response.raise_for_status()
+        result = response.json()
+    except requests.RequestException as exc:
+        status = exc.response.status_code if exc.response is not None else '网络错误'
+        print(f'  ⚠️ Server酱请求失败（{status}），页面生成与部署不受影响')
+        return False
+    except ValueError:
+        print('  ⚠️ Server酱返回了非JSON响应，页面生成与部署不受影响')
+        return False
+
+    if result.get('code') != 0:
+        print(f'  ⚠️ Server酱发送失败：{result.get("message", "未知错误")}')
+        return False
+
+    print(f'  ✅ Server酱微信提醒已发送：{title}')
+    if not test:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(NOTIFY_STATE_PATH, 'w', encoding='utf-8') as f:
+            json.dump({
+                'fingerprint': fingerprint,
+                'signal_date': signal_date,
+                'notified_at': beijing_now().strftime('%Y-%m-%d %H:%M:%S'),
+            }, f, ensure_ascii=False, indent=2)
+    return True
+
+
 # ========== 主流程 ==========
 def main():
     parser = argparse.ArgumentParser(description='B4V10 每日信号生成器 — Panda AI')
@@ -1768,6 +1859,10 @@ def main():
     with open(out_json, 'w', encoding='utf-8') as f:
         json.dump(signal_json, f, ensure_ascii=False, indent=2)
     print(f'  ✅ JSON已保存: {out_json}')
+
+    # 8. Server酱微信提醒（仅在最终方向或仓位变化时发送，失败不阻断页面部署）
+    notify_test = os.environ.get('SERVERCHAN_NOTIFY_TEST', '').lower() == 'true'
+    maybe_send_serverchan(df, latest, test=notify_test)
 
     print(f'\n✅ 完成! 共 {len(trades)} 笔调仓记录')
     print('=' * 50)
