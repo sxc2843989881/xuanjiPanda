@@ -1,17 +1,19 @@
-"""B4V10 成长价值轮动策略 — 每日信号生成器（B4V9基线 + HAD）
+"""B4V11 成长价值轮动策略 — 每日信号生成器（B4V10 + 第16层 VIG）
 本脚本完全自包含，可直接在 GitHub Actions 上运行。
 依赖: pip install requests pandas numpy matplotlib
 
-B4V10 = B4V9 生产基线 + 第15层持有间隔自适应确认（HAD）
-有效策略层级 = B4V4(6层) + 第10层 AW反打脸保护(slow_dc) + 第11层 RCD轮动减仓(rot_z) + 第15层 HAD
+B4V11 = B4V10 + 第16层波动率失效闸门（VIG, Volatility Invalidation Gate）
+有效策略层级 = B4V4(6层) + AW反打脸保护(slow_dc) + RCD轮动减仓(rot_z) + HAD + VIG
   - 第10层 AW: 近35日T符号翻转>=5次判为震荡态, 震荡态内换向确认门槛为当前翻转 dc+2,
     削减低质量"来回切"换向; fw=35 比 fw=20 判定更严格, 仅在真震荡时加严
   - 第11层 RCD: 持有腿波动率标准化急跌(<=-1.6σ)且相对另一腿超额<=-4%且另一腿上涨
     (资金轮动型急跌)时, 仓位减半; 持有腿止跌回升或方向切换后回补
   - 第15层 HAD: 距上次原始T翻转>=15个交易日时本次确认DC=4，否则DC=5；
     每次全量重算历史翻转序列，仅使用截至当日的信息，无需额外持久化状态
-官方引擎(截至2026-11-06): 年化47.23% / Calmar2.265 / 最大回撤-20.85%
-  (vs B4V9固定DC=5: 44.97% / 2.042 / -22.03%)
+  - 第16层 VIG(两档兼顾): 成长100 37日已实现年化波动 >65% 时仓位减半, >70% 时空仓;
+    波动回落到 <=65% 自动恢复原信号; 每日滚动重算, 无迟滞/无最短持有期
+官方引擎(2013-01~2026-12-25全量): 年化47.00% / 最大回撤-20.85% / Sharpe1.8925 / Calmar2.2545
+  (vs B4V10: 44.40% / -30.92% / 1.7578 / 1.4361)
 
 继承自B4V4：
   - 信号与收益计算与官方引擎同源：使用成长100(480080)/价值100(480081)指数，
@@ -59,7 +61,7 @@ plt.rcParams['axes.unicode_minus'] = False
 
 warnings.filterwarnings('ignore')
 
-# ========== B4V10策略配置 ==========
+# ========== B4V11策略配置 ==========
 # 信号与收益计算统一使用官方引擎同源指数：成长100(480080)/价值100(480081)
 CODE_G = '480080'     # 成长100指数（策略信号基准）
 CODE_V = '480081'     # 价值100指数（策略信号基准）
@@ -72,7 +74,7 @@ GROWTH_ETF_NAME = '易方达成长ETF'
 VALUE_ETF_NAME = '易方达价值ETF'
 FETCH_START = '2012-01-01'   # 拉取起始日期（覆盖官方引擎2013起全量回测）
 
-# B4V10策略核心参数（与 strategies/growth_value_rotation_b4v10/params.py BASELINE_PARAMS 一致）
+# B4V11策略核心参数（与 strategies/growth_value_rotation_b4v11/params.py BASELINE_PARAMS 一致）
 B4_PARAMS = dict(
     dc=5,                # 方向确认天数
     dc_tolerance=0.09,   # DC容差：连续dc天中允许1天反向但|T|<=0.09，仍算一致
@@ -115,6 +117,11 @@ B4_PARAMS = dict(
     dc_sched_threshold=15,       # 距上次原始翻转 >=15 个交易日使用 fast
     dc_sched_fast=4,             # 长间隔翻转确认天数
     dc_sched_slow=5,             # 短间隔翻转确认天数（基线 dc）
+    # 第16层：波动率失效闸门 VIG（37日已实现年化波动，两档）
+    vol_gate_mode='tier',        # none/cash/half/tier；tier=65~70%半仓, >70%空仓
+    vol_gate_window=37,          # 成长100 已实现波动率窗口（交易日）
+    vol_gate_thr=65.0,           # 第一档阈值（%）：>65% 半仓
+    vol_gate_thr2=70.0,          # 第二档阈值（%）：>70% 空仓
 )
 
 
@@ -338,7 +345,7 @@ def _etf_fallback_fill(cached_df, code, name):
     return combined.set_index('date')['close']
 
 
-# ========== B4V10 辅助函数 ==========
+# ========== B4V11 辅助函数 ==========
 def _calc_low_peak_rise(g_close, lookback_window):
     """预计算每个交易日的Low、Peak、peak_rise_pct、current_rise_pct、rise_days
 
@@ -382,9 +389,9 @@ def _calc_low_peak_rise(g_close, lookback_window):
     return low_series, peak_series, peak_rise_pct_series, current_rise_pct_series, rise_days_series
 
 
-# ========== B4V10 信号计算（B4V9基线 + 第15层HAD） ==========
+# ========== B4V11 信号计算（B4V9基线 + 第15层HAD） ==========
 def compute_signals(g_close, v_close, params):
-    """B4V10 信号计算（B4V9生产基线 + 第15层HAD）
+    """B4V11 信号计算（B4V9生产基线 + 第15层HAD）
 
     有效层级：
     第1层 DC   — 方向确认：T值方向需连续 dc 天一致才确认（容差允许1天反向|T|<=dc_tolerance）
@@ -396,6 +403,7 @@ def compute_signals(g_close, v_close, params):
     第5层 牛市止损 — 超级牛市锁满全程; 新高试错或时间到期解锁
     第8层 黑天鹅保护 — 固定10日动量解锁
     第11层 RCD — 轮动型单腿急跌(波动率标准化<=-1.6σ)时仓位减半，止跌回补
+    第16层 VIG — 成长100 37日年化波动 >65% 半仓, >70% 空仓; <=65% 恢复原信号
     """
     # 比价 = 成长/价值
     ratio = g_close / v_close
@@ -482,7 +490,7 @@ def compute_signals(g_close, v_close, params):
     # 震荡态检测: 近 aw_flip_window 日 T 符号翻转次数 >= aw_flip_thresh → 震荡态。
     # HAD启用时，震荡态门槛随当前翻转联动为dc+2；否则保持固定aw_dc_strict。
     # 非震荡态行为完全不变。慢均线预热不足的早期区间不判震荡。
-    # 与 strategies/growth_value_rotation_b4v10/signal_generator_dct.py 同源（标签 growth/value）。
+    # 与 strategies/growth_value_rotation_b4v11/signal_generator_dct.py 同源（标签 growth/value）。
     aw_mode = params.get('aw_mode', 'none')
     aw_whipsaw_flag = np.zeros(n, dtype=bool)
     if aw_mode != 'none':
@@ -662,7 +670,7 @@ def compute_signals(g_close, v_close, params):
     # 仅"资金轮动型"急跌减仓: 持有腿波动率标准化急跌 + 相对另一腿显著走弱 + 另一腿上涨。
     # 普跌型(两腿同跌)不干预, 交给L8清仓与V型反弹, 避免反弹中踏空。
     # 动作: 触发后 wt *= dr_scale(半仓); 持有腿止跌回升(dr_rec)或方向切换后回补。
-    # 与 strategies/growth_value_rotation_b4v10/signal_generator_dct.py 同源。
+    # 与 strategies/growth_value_rotation_b4v11/signal_generator_dct.py 同源。
     dr_mode = params.get('dr_mode', 'none')
     rcd_flag = np.zeros(n, dtype=bool)
     if dr_mode != 'none':
@@ -722,6 +730,36 @@ def compute_signals(g_close, v_close, params):
                 wt.iloc[i] = wt.iloc[i] * sc
                 rcd_flag[i] = True
 
+    # ===== L16: 波动率失效闸门 (VIG — Volatility Invalidation Gate) =====
+    # 成长100 N日已实现年化波动 = STDEV(日收益,N)*sqrt(250)*100。
+    # 两档(tier): >65% 半仓, >70% 空仓; <=65% 不干预; 只改权重、不改方向; 无迟滞。
+    # 与 strategies/growth_value_rotation_b4v11/signal_generator_dct.py 同源。
+    vol_gate_mode = params.get('vol_gate_mode', 'none')
+    vg_half_flag = np.zeros(n, dtype=bool)
+    vg_cash_flag = np.zeros(n, dtype=bool)
+    vol_gate_val = pd.Series(np.nan, index=index)
+    if vol_gate_mode != 'none':
+        _vg_win = int(params.get('vol_gate_window', 37))
+        _vg_thr = float(params.get('vol_gate_thr', 65.0))
+        _vg_thr2 = float(params.get('vol_gate_thr2', 70.0))
+        vol_gate_val = g_close.pct_change().rolling(_vg_win).std() * np.sqrt(250) * 100.0
+        _vgv = vol_gate_val.fillna(0.0).values
+        for i in range(n):
+            if vol_gate_mode == 'tier':
+                if _vgv[i] > _vg_thr2:
+                    wt.iloc[i] = 0.0
+                    vg_cash_flag[i] = True
+                elif _vgv[i] > _vg_thr:
+                    wt.iloc[i] = wt.iloc[i] * 0.5
+                    vg_half_flag[i] = True
+            elif _vgv[i] > _vg_thr:
+                if vol_gate_mode == 'cash':
+                    wt.iloc[i] = 0.0
+                    vg_cash_flag[i] = True
+                elif vol_gate_mode == 'half':
+                    wt.iloc[i] = wt.iloc[i] * 0.5
+                    vg_half_flag[i] = True
+
     # 构建明细 DataFrame
     df = pd.DataFrame(index=index)
     df['ratio'] = ratio
@@ -741,6 +779,9 @@ def compute_signals(g_close, v_close, params):
     df['l5_lock'] = l5_lock_flag
     df['aw_whipsaw'] = aw_whipsaw_flag
     df['rcd_derisk'] = rcd_flag
+    df['vol_gate'] = vol_gate_val
+    df['vg_half'] = vg_half_flag
+    df['vg_cash'] = vg_cash_flag
     return df
 
 
@@ -856,7 +897,7 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
     v_days = (recent['dir'] == 'value').sum()
     c_days = n - g_days - v_days
 
-    version_info = (f'B4V10(指数同源·HAD持有间隔确认+AW反打脸fw{p.get("aw_flip_window", 35)}+RCD轮动减仓) · '
+    version_info = (f'B4V11(指数同源·VIG波动率闸门{p.get("vol_gate_window", 37)}日{p.get("vol_gate_thr", 65):.0f}/{p.get("vol_gate_thr2", 70):.0f}两档+HAD持有间隔确认+AW反打脸fw{p.get("aw_flip_window", 35)}+RCD轮动减仓) · '
                     f'成长100/价值100 · '
                     f'DC={p.get("dc_sched_fast", 4)}/{p.get("dc_sched_slow", 5)}(间隔≥{p.get("dc_sched_threshold", 15)}日→{p.get("dc_sched_fast", 4)}) '
                     f'容差={p.get("dc_tolerance", 0)} DCD={p["dcd"]} '
@@ -929,7 +970,7 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>B4V10 · 每日信号 — Panda AI</title>
+<title>B4V11 · 每日信号 — Panda AI</title>
 <script src="assets/chart.umd.min.js"></script>
 <script src="assets/chartjs-plugin-zoom.min.js"></script>
 <style>
@@ -1027,7 +1068,7 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
 <div class="container">
   <div class="header">
     <div>
-      <h1>⚡ B4V10 · Panda AI</h1>
+      <h1>⚡ B4V11 · Panda AI</h1>
       <div class="sub">{version_info}</div>
     </div>
     <div class="date">{beijing_now().strftime('%Y-%m-%d<br>%H:%M')}</div>
@@ -1052,7 +1093,7 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
         <div class="row"><span class="label">比价偏离MA20</span>
           <span class="value">{latest['dev_pct']:+.2f}%</span></div>
         <div class="row"><span class="label">策略版本</span>
-          <span class="value">B4V10 (HAD持有间隔确认 + AW反打脸fw35 + RCD轮动减仓 + L5锁满全程)</span></div>
+          <span class="value">B4V11 (VIG波动率闸门37日65/70两档 + HAD持有间隔确认 + AW反打脸fw35 + RCD轮动减仓 + L5锁满全程)</span></div>
       </div>
     </div>
   </div>
@@ -1091,7 +1132,7 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
   </div>
 
   <div class="charts">
-    <img src="data:image/png;base64,{chart_b64}" alt="B4V10信号图表">
+    <img src="data:image/png;base64,{chart_b64}" alt="B4V11信号图表">
   </div>
 
   <div class="grid">
@@ -1167,7 +1208,7 @@ def make_html(signal, df, chart_b64, trades=None, params=None, nav_data=None, in
   </div>
 
   <div class="footer">
-    B4V10 · 成长价值轮动策略（HAD持有间隔确认 · L5锁满全程 · AW反打脸 · RCD轮动减仓 · 指数同源）<br>
+    B4V11 · 成长价值轮动策略（VIG波动率闸门37日65/70两档 · HAD持有间隔确认 · L5锁满全程 · AW反打脸 · RCD轮动减仓 · 指数同源）<br>
     信号基准: 成长100(480080)/价值100(480081) · 收益按指数收盘价计<br>
     实盘通道: 易方达成长ETF(159259)/易方达价值ETF(159263)<br>
     参数: DC={p.get("dc_sched_fast", 4)}/{p.get("dc_sched_slow", 5)}(翻转间隔≥{p.get("dc_sched_threshold", 15)}日→{p.get("dc_sched_fast", 4)}) 容差={p.get("dc_tolerance", 0)} DCD={p["dcd"]} rt={p["rt"]} BIAS={p["bias_high"]} 动量={p["momentum_period"]}日<br>
@@ -1624,11 +1665,11 @@ def maybe_send_serverchan(df, latest, test=False):
     old_label = f'{labels.get(dir_prev, dir_prev)} {wt_prev * 100:.0f}%'
     new_label = f'{labels.get(dir_now, dir_now)} {wt_now * 100:.0f}%'
     if test:
-        title = 'B4V10微信提醒测试'
+        title = 'B4V11微信提醒测试'
     elif dir_now != dir_prev:
-        title = f'B4V10信号切换：{labels.get(dir_prev, dir_prev)}→{labels.get(dir_now, dir_now)}'
+        title = f'B4V11信号切换：{labels.get(dir_prev, dir_prev)}→{labels.get(dir_now, dir_now)}'
     else:
-        title = f'B4V10仓位调整：{labels.get(dir_now, dir_now)} {wt_now * 100:.0f}%'
+        title = f'B4V11仓位调整：{labels.get(dir_now, dir_now)} {wt_now * 100:.0f}%'
 
     body = (
         f'**信号日期**：{signal_date}\n\n'
@@ -1679,15 +1720,15 @@ def maybe_send_serverchan(df, latest, test=False):
 
 # ========== 主流程 ==========
 def main():
-    parser = argparse.ArgumentParser(description='B4V10 每日信号生成器 — Panda AI')
+    parser = argparse.ArgumentParser(description='B4V11 每日信号生成器 — Panda AI')
     parser.add_argument('--out-dir', type=str, default=None,
                         help='输出目录，默认 signal_page_b4/docs/')
     args = parser.parse_args()
 
     print('=' * 50)
-    print('  ⚡ B4V10 (HAD持有间隔确认 + AW反打脸 + RCD轮动减仓) 每日信号生成器')
+    print('  ⚡ B4V11 (VIG波动率闸门37日65/70两档 + HAD持有间隔确认 + AW反打脸 + RCD轮动减仓) 每日信号生成器')
     print(f'  {beijing_now().strftime("%Y-%m-%d %H:%M")}')
-    print(f'  策略版本: B4V10 (B4V9生产基线 + 第15层HAD)')
+    print(f'  策略版本: B4V11 (B4V10 + 第16层VIG tier 37日 65/70)')
     print(f'  参数: DC={B4_PARAMS.get("dc_sched_fast")}/{B4_PARAMS.get("dc_sched_slow")} '
           f'HAD阈值={B4_PARAMS.get("dc_sched_threshold")}日 DCD={B4_PARAMS["dcd"]} '
           f'rt={B4_PARAMS["rt"]} 动量={B4_PARAMS["momentum_period"]}日 '
@@ -1703,8 +1744,8 @@ def main():
     g, v = g[common], v[common]
     print(f'  共同交易日: {len(g)}天 ({g.index[0].date()} ~ {g.index[-1].date()})')
 
-    # 2. 计算信号（B4V10：B4V9生产基线 + 第15层HAD）
-    print('\n🧮 计算信号 (B4V10 HAD+AW+RCD 逻辑)...')
+    # 2. 计算信号（B4V11 = B4V10 + 第16层VIG）
+    print('\n🧮 计算信号 (B4V11 VIG+HAD+AW+RCD 逻辑)...')
     df = compute_signals(g, v, B4_PARAMS)
 
     # 2.5 计算P&L净值（与官方引擎同源：基于指数收盘价）
@@ -1739,7 +1780,13 @@ def main():
         target = '空仓'
         etf_follow = '空仓'
 
-    if wt_now == 0:
+    _vg_val_now = float(last['vol_gate']) if pd.notna(last.get('vol_gate', np.nan)) else float('nan')
+    _vg_state_now = 'cash' if bool(last.get('vg_cash', False)) else ('half' if bool(last.get('vg_half', False)) else 'off')
+    if _vg_state_now == 'cash':
+        advice = f'VIG波动率闸门：37日年化波动 {_vg_val_now:.1f}% > 70%，空仓保护（波动回落至≤70%先半仓、≤65%恢复原信号）'
+    elif _vg_state_now == 'half':
+        advice = f'VIG波动率闸门：37日年化波动 {_vg_val_now:.1f}% 处于 65~70%，仓位减半（≤65%恢复原信号）'
+    elif wt_now == 0:
         if df['l5_lock'].iloc[-1]:
             advice = 'L5牛市止损锁定中 — 超级牛市见顶后的锁定期内禁止回买成长，仅允许持有价值或现金，锁定到期或创新高后自动解锁'
         else:
@@ -1779,6 +1826,8 @@ def main():
         'slope': last['slope'],
         'dev_pct': last['dev'] * 100,
         'l5_lock': bool(last.get('l5_lock', False)),
+        'vol_gate': _vg_val_now,
+        'vg_state': _vg_state_now,
         'target': target,
         'basis': basis_name,
         'advice': advice,
@@ -1825,7 +1874,7 @@ def main():
     # JSON信号输出
     signal_json = {
         'generated_at': beijing_now().strftime('%Y-%m-%d %H:%M:%S'),
-        'strategy': 'B4V10 (HAD持有间隔确认 + AW反打脸fw35 + RCD轮动减仓 + L5锁满全程 · 指数同源)',
+        'strategy': 'B4V11 (B4V10 + VIG波动率闸门37日65/70两档 + HAD + AW + RCD + L5锁满全程 · 指数同源)',
         'params': B4_PARAMS,
         'latest_signal': {
             'date': df.index[-1].strftime('%Y-%m-%d'),
@@ -1837,6 +1886,8 @@ def main():
             'slope': float(last['slope']),
             'deviation_pct': float(last['dev'] * 100),
             'l5_lock': bool(last.get('l5_lock', False)),
+            'vol_gate_pct': (None if not np.isfinite(_vg_val_now) else float(_vg_val_now)),
+            'vg_state': _vg_state_now,
             'nav': float(current_nav),
             'pnl_pct': float(pnl_pct),
             'ann_ret': float(ann_ret),
